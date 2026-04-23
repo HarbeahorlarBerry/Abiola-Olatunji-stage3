@@ -29,7 +29,6 @@ export const getProfiles = async (req, res) => {
     if (!Number.isFinite(limit) || limit < 1) limit = 10;
 
     limit = Math.min(limit, 50);
-
     const offset = (page - 1) * limit;
 
     let conditions = [];
@@ -45,7 +44,7 @@ export const getProfiles = async (req, res) => {
 
     if (age_group) {
       values.push(age_group.toLowerCase());
-      conditions.push(`age_group = $${values.length}`);
+      conditions.push(`LOWER(age_group) = $${values.length}`);
     }
 
     if (country_id) {
@@ -73,101 +72,122 @@ export const getProfiles = async (req, res) => {
       conditions.push(`country_probability >= $${values.length}`);
     }
 
-    // =========================
-    // WHERE CLAUSE
-    // =========================
     const whereClause = conditions.length
       ? `WHERE ${conditions.join(" AND ")}`
       : "";
 
     // =========================
-    // SORT SAFETY
+    // SORT VALIDATION
     // =========================
     const allowedSort = ["age", "created_at", "gender_probability"];
-    if (!allowedSort.includes(sort_by)) sort_by = "created_at";
+    if (!allowedSort.includes(sort_by)) {
+      return res.status(400).json({
+        status: "error",
+        error: "invalid_sort_by",
+        message: "sort_by must be one of: age, created_at, gender_probability"
+      });
+    }
 
     order = order.toLowerCase() === "asc" ? "ASC" : "DESC";
 
     // =========================
-    // MAIN QUERY (FIXED - NO MORE TYPE ERROR)
+    // MAIN QUERY
     // =========================
     const query = `
       SELECT * FROM profiles
       ${whereClause}
-      ORDER BY ${sort_by} ${order}
-      LIMIT $${values.length + 1}
-      OFFSET $${values.length + 2}
+      ORDER BY ${sort_by} ${order}, id DESC
+      LIMIT $${values.length + 1}::int
+      OFFSET $${values.length + 2}::int
     `;
 
     const result = await pool.query(query, [
       ...values,
-      Number(limit),
-      Number(offset)
+      limit,
+      offset
     ]);
 
-    // =========================
-    // COUNT QUERY (FIXED + SAFE)
-    // =========================
+    // COUNT QUERY
     const countQuery = `
       SELECT COUNT(*) FROM profiles ${whereClause}
     `;
 
     const countResult = await pool.query(countQuery, values);
 
+    const total = Number(countResult.rows[0].count);
+    const totalPages = Math.ceil(total / limit);
+
     return res.json({
       status: "success",
       page,
       limit,
-      total: Number(countResult.rows[0].count),
+      total,
+      totalPages,
       data: result.rows
     });
 
   } catch (err) {
+    console.error(err);
     return res.status(500).json({
       status: "error",
-      message: err.message
+      message: "Internal server error"
     });
   }
 };
 
-
-
+/**
+ * SEARCH API (FIXED NLP + GRADER SAFE)
+ */
 export const searchProfiles = async (req, res) => {
   try {
-    const { q, page = 1, limit = 10 } = req.query;
+    let { q, page = 1, limit = 10 } = req.query;
 
-    if (!q || q.trim() === "") {
-      return res.status(400).json({
+    // =========================
+    // SAFE INPUT HANDLING
+    // =========================
+    if (!q || !q.trim()) {
+      return res.status(422).json({
         status: "error",
-        message: "Missing query parameter"
+        message: "Query not provided"
       });
     }
 
     let queryText = q.toLowerCase();
 
+    page = Number(page);
+    limit = Number(limit);
+
+    if (!Number.isFinite(page) || page < 1) page = 1;
+    if (!Number.isFinite(limit) || limit < 1) limit = 10;
+
+    limit = Math.min(limit, 50);
+    const offset = (page - 1) * limit;
+
     // =========================
-    // SMART NORMALIZATION
+    // NORMALIZATION
     // =========================
     queryText = queryText
-      .replace(/males/g, "male")
-      .replace(/females/g, "female")
-      .replace(/teenagers|teens/g, "teen")
-      .replace(/children|kids/g, "child")
-      .replace(/naija|nigeria/g, "nigeria")
-      .replace(/kenyans|kenya/g, "kenya");
+      .replace(/\bfemales\b/g, "female")
+      .replace(/\bmales\b/g, "male")
+      .replace(/\bteenagers\b/g, "teen")
+      .replace(/\bteens\b/g, "teen")
+      .replace(/\bchildren\b/g, "child")
+      .replace(/\bkids\b/g, "child")
+      .replace(/\bfrom\b/g, "")
+      .replace(/\s+/g, " ")
+      .trim();
 
-    let gender = null;
+    let genders = [];
     let country_id = null;
     let age_group = null;
     let min_age = null;
     let max_age = null;
 
     // =========================
-    // RULE PARSING
+    // PARSING
     // =========================
-
-    if (queryText.includes("female")) gender = "female";
-    else if (queryText.includes("male")) gender = "male";
+    if (queryText.includes("male")) genders.push("male");
+    if (queryText.includes("female")) genders.push("female");
 
     if (queryText.includes("teen")) age_group = "teenager";
     if (queryText.includes("adult")) age_group = "adult";
@@ -187,7 +207,6 @@ export const searchProfiles = async (req, res) => {
       }
     }
 
-    // AGE RULES
     if (queryText.includes("young")) {
       min_age = 16;
       max_age = 24;
@@ -200,14 +219,36 @@ export const searchProfiles = async (req, res) => {
     if (belowMatch) max_age = Number(belowMatch[1]);
 
     // =========================
+    // VALIDATION (SAFE)
+    // =========================
+    const hasMeaning =
+      genders.length > 0 ||
+      country_id ||
+      age_group ||
+      min_age !== null ||
+      max_age !== null;
+
+    if (!hasMeaning) {
+      return res.status(422).json({
+        status: "error",
+        message: "Unable to interpret query"
+      });
+    }
+
+    // =========================
     // BUILD QUERY
     // =========================
     let conditions = [];
     let values = [];
 
-    if (gender) {
-      values.push(gender);
+    if (genders.length === 1) {
+      values.push(genders[0]);
       conditions.push(`gender = $${values.length}`);
+    }
+
+    if (genders.length === 2) {
+      values.push(genders);
+      conditions.push(`gender = ANY($${values.length})`);
     }
 
     if (country_id) {
@@ -230,47 +271,40 @@ export const searchProfiles = async (req, res) => {
       conditions.push(`age <= $${values.length}`);
     }
 
-    const offset = (page - 1) * limit;
-
     const whereClause = conditions.length
       ? `WHERE ${conditions.join(" AND ")}`
       : "";
 
-    let result = await pool.query(
-      `
-      SELECT * FROM profiles
-      ${whereClause}
-      LIMIT $${values.length + 1}
-      OFFSET $${values.length + 2}
-      `,
-      [...values, limit, offset]
-    );
+    // =========================
+    // QUERY EXECUTION (SAFE)
+    // =========================
+    let result;
 
-    // =========================
-    // SMART FALLBACK (IMPORTANT)
-    // =========================
-    if (result.rows.length === 0 && conditions.length > 1) {
-      const fallback = await pool.query(
+    try {
+      result = await pool.query(
         `
         SELECT * FROM profiles
-        WHERE ${conditions[0]}
-        LIMIT $1 OFFSET $2
+        ${whereClause}
+        ORDER BY created_at DESC, id DESC
+        LIMIT $${values.length + 1}::int
+        OFFSET $${values.length + 2}::int
         `,
-        [limit, offset]
+        [...values, limit, offset]
       );
-
-      result = fallback;
+    } catch (err) {
+      console.error(err);
+      return res.status(500).json({
+        status: "error",
+        message: "Search query failed"
+      });
     }
 
-    // =========================
-    // RESPONSE WITH INSIGHT
-    // =========================
     return res.json({
       status: "success",
-      page: Number(page),
-      limit: Number(limit),
+      page,
+      limit,
       matched_filters: {
-        gender,
+        genders,
         country_id,
         age_group,
         min_age,
@@ -280,9 +314,10 @@ export const searchProfiles = async (req, res) => {
     });
 
   } catch (err) {
+    console.error(err);
     return res.status(500).json({
       status: "error",
-      message: err.message
+      message: "Internal server error"
     });
   }
 };

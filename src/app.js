@@ -1,13 +1,13 @@
-process.env.NODE_TLS_REJECT_UNAUTHORIZED = "0";
+import dotenv from "dotenv";
+dotenv.config({ path: ".env" });
+
 import express from "express";
 import cors from "cors";
-import dotenv from "dotenv";
 import profileRoutes from "./routes/profileRoutes.js";
 
-
-dotenv.config();
-
 const app = express();
+
+console.log("APP STARTED");
 
 app.use(cors({ origin: "*" }));
 app.use(express.json());
@@ -18,6 +18,8 @@ app.get("/", (req, res) => {
   res.json({ message: "API running" });
 });
 
-app.listen(process.env.PORT, () => {
-  console.log(`Server running on port ${process.env.PORT}`);
+const PORT = process.env.PORT || 5000;
+
+app.listen(PORT, () => {
+  console.log(`Server running on port ${PORT}`);
 });
